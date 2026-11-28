@@ -330,8 +330,9 @@ export function toPublicProductDto(
   };
 }
 
-async function assertSkuAvailable(sku: string, exceptProductId?: string): Promise<void> {
+async function assertSkuAvailable(sku: string | null | undefined, exceptProductId?: string): Promise<void> {
   const normalizedSku = normalizeSku(sku);
+  if (!normalizedSku) return;
   const existing = await productsRepository.findBySkuIncludingDeleted(normalizedSku);
   if (!existing || existing.id === exceptProductId) return;
   if (existing.deletedAt) {
@@ -429,11 +430,11 @@ export const productsService = {
 
   async validateForQuote(
     productIds: string[]
-  ): Promise<Map<string, { id: string; name: string; sku: string }>> {
+  ): Promise<Map<string, { id: string; name: string; sku: string | null }>> {
     const products = await productsRepository.findForQuoteValidation(productIds);
     const productMap = new Map(products.map((p) => [p.id, p]));
 
-    const snapshotMap = new Map<string, { id: string; name: string; sku: string }>();
+    const snapshotMap = new Map<string, { id: string; name: string; sku: string | null }>();
 
     for (const id of productIds) {
       const product = productMap.get(id);
@@ -467,7 +468,9 @@ export const productsService = {
     await assertValidBrand(body.brandId);
     await assertValidCategory(body.categoryId);
     const normalizedSku = normalizeSku(body.sku);
-    await assertSkuAvailable(normalizedSku);
+    if (normalizedSku) {
+      await assertSkuAvailable(normalizedSku);
+    }
     const slug = await resolveUniqueProductSlug(body.name);
 
     try {
