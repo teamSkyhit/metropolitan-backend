@@ -83,6 +83,7 @@
   },
   "overrides": {
     "deepmerge-ts": "^8.0.0",
+    "effect": "^3.22.1",
     "source-map-js": "^1.2.2"
   }
 }
