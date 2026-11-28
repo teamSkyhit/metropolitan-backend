@@ -213,7 +213,7 @@ export const relatedProductSummarySchema = z.object({
   id: z.uuid(),
   name: z.string(),
   slug: z.string(),
-  sku: z.string(),
+  sku: z.string().nullable(),
   imageUrl: z.string().nullable().optional(),
   price: z.number().nullable().optional(),
   priceVisibility: z.boolean().default(true),
@@ -246,7 +246,7 @@ export const productSchema = z
     id: z.uuid(),
     name: z.string(),
     slug: z.string(),
-    sku: z.string(),
+    sku: z.string().nullable(),
     brandId: z.uuid(),
     categoryId: z.uuid(),
     shortDescription: z.string().nullable().optional(),
@@ -280,30 +280,32 @@ export const productSchema = z
 
 export const skuRegex = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 
-export function normalizeSku(sku: string): string {
+export function normalizeSku(sku?: string | null): string | null {
+  if (!sku || !sku.trim()) return null;
   return sku.trim().toUpperCase();
 }
 
 export const productSkuSchema = z
   .string()
   .trim()
-  .min(1, 'SKU is required')
   .max(100, 'SKU cannot exceed 100 characters')
-  .regex(
-    skuRegex,
+  .refine(
+    (val) => val === '' || skuRegex.test(val),
     'SKU must start with an alphanumeric character and may only contain letters, numbers, hyphens, underscores, dots, and slashes'
-  );
+  )
+  .optional()
+  .nullable();
 
 export const updateProductSkuSchema = z
   .string()
   .trim()
-  .min(1, 'SKU cannot be empty')
   .max(100, 'SKU cannot exceed 100 characters')
-  .regex(
-    skuRegex,
+  .refine(
+    (val) => val === '' || skuRegex.test(val),
     'SKU must start with an alphanumeric character and may only contain letters, numbers, hyphens, underscores, dots, and slashes'
   )
-  .optional();
+  .optional()
+  .nullable();
 
 export const createProductBodySchema = z
   .object({
@@ -486,7 +488,7 @@ export const publicRelatedProductItemSchema = z.object({
   id: z.uuid(),
   name: z.string(),
   slug: z.string(),
-  sku: z.string(),
+  sku: z.string().nullable(),
   imageUrl: z.string().nullable().optional(),
   price: z.number().nullable().optional(),
   priceVisibility: z.string().or(z.boolean()).optional(),
@@ -499,7 +501,7 @@ export const publicProductSchema = z
     id: z.uuid(),
     name: z.string(),
     slug: z.string(),
-    sku: z.string(),
+    sku: z.string().nullable(),
     shortDescription: z.string().nullable().optional(),
     description: z.string().nullable(),
     overview: z.string().nullable().optional(),

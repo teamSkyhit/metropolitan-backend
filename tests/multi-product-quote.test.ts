@@ -6,10 +6,10 @@ import { signInAs, type Session } from './helpers/auth';
 import { prisma, resetDatabase } from './helpers/db';
 
 let admin: Session;
-let prod1: { id: string; name: string; sku: string };
-let prod2: { id: string; name: string; sku: string };
-let draftProd: { id: string; name: string; sku: string };
-let deletedProd: { id: string; name: string; sku: string };
+let prod1: { id: string; name: string; sku: string | null };
+let prod2: { id: string; name: string; sku: string | null };
+let draftProd: { id: string; name: string; sku: string | null };
+let deletedProd: { id: string; name: string; sku: string | null };
 
 beforeEach(async () => {
   await resetDatabase();

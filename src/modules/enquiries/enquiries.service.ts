@@ -160,7 +160,7 @@ export const enquiriesService = {
         return {
           productId: item.productId,
           productIdRef: snapshot.id,
-          sku: snapshot.sku,
+          sku: snapshot.sku ?? 'SKU-PENDING',
           productName: snapshot.name,
           quantity: item.quantity,
         };

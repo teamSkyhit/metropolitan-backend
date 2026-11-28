@@ -300,27 +300,99 @@ describe('Product Creation & Validation', () => {
     expect(res2.body.data.slug).toBe('product-2');
   });
 
-  it('rejects missing or invalid SKU with 400', async () => {
+  it('rejects invalid SKU format or length exceeding 100 with 400', async () => {
     const brand = await createTestBrand();
     const category = await createTestCategory();
 
     await api()
       .post('/api/v1/products')
       .set(admin.auth)
-      .send({ name: 'Product', brandId: brand.id, categoryId: category.id })
-      .expect(400);
-
-    await api()
-      .post('/api/v1/products')
-      .set(admin.auth)
-      .send({ name: 'Product', sku: '  ', brandId: brand.id, categoryId: category.id })
-      .expect(400);
-
-    await api()
-      .post('/api/v1/products')
-      .set(admin.auth)
       .send({ name: 'Product', sku: 'S'.repeat(101), brandId: brand.id, categoryId: category.id })
       .expect(400);
+
+    await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product', sku: '###invalid', brandId: brand.id, categoryId: category.id })
+      .expect(400);
+  });
+
+  it('allows creating products without SKU (omitted, null, empty string, or whitespace), saving as null', async () => {
+    const brand = await createTestBrand();
+    const category = await createTestCategory();
+
+    const omittedRes = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product Omitted SKU', brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(omittedRes.body.data.sku).toBeNull();
+
+    const nullRes = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product Null SKU', sku: null, brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(nullRes.body.data.sku).toBeNull();
+
+    const emptyRes = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product Empty SKU', sku: '', brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(emptyRes.body.data.sku).toBeNull();
+
+    const whitespaceRes = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product Whitespace SKU', sku: '   ', brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(whitespaceRes.body.data.sku).toBeNull();
+  });
+
+  it('allows multiple products with null SKU without unique constraint conflict', async () => {
+    const brand = await createTestBrand();
+    const category = await createTestCategory();
+
+    const p1 = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product Null 1', sku: null, brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(p1.body.data.sku).toBeNull();
+
+    const p2 = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product Null 2', sku: null, brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(p2.body.data.sku).toBeNull();
+  });
+
+  it('allows updating SKU to null or empty string', async () => {
+    const brand = await createTestBrand();
+    const category = await createTestCategory();
+
+    const created = await api()
+      .post('/api/v1/products')
+      .set(admin.auth)
+      .send({ name: 'Product To Clear SKU', sku: 'CLEAR-ME-01', brandId: brand.id, categoryId: category.id })
+      .expect(201);
+    expect(created.body.data.sku).toBe('CLEAR-ME-01');
+
+    const updatedNull = await api()
+      .patch(`/api/v1/products/${created.body.data.id}`)
+      .set(admin.auth)
+      .send({ sku: null })
+      .expect(200);
+    expect(updatedNull.body.data.sku).toBeNull();
+
+    const updatedEmpty = await api()
+      .patch(`/api/v1/products/${created.body.data.id}`)
+      .set(admin.auth)
+      .send({ sku: '' })
+      .expect(200);
+    expect(updatedEmpty.body.data.sku).toBeNull();
   });
 
   it('rejects product creation with imageUrl in payload with 400', async () => {

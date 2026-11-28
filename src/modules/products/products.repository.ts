@@ -429,7 +429,9 @@ export const productsRepository = {
 
   async findForQuoteValidation(
     ids: string[]
-  ): Promise<Array<{ id: string; name: string; sku: string; status: string; deletedAt: Date | null }>> {
+  ): Promise<
+    Array<{ id: string; name: string; sku: string | null; status: string; deletedAt: Date | null }>
+  > {
     if (ids.length === 0) return [];
     return prisma.product.findMany({
       where: { id: { in: ids } },
@@ -454,7 +456,7 @@ export const productsRepository = {
       data: {
         name: data.name.trim(),
         slug: data.slug.trim().toLowerCase(),
-        sku: data.sku.trim().toUpperCase(),
+        sku: data.sku && data.sku.trim() !== '' ? data.sku.trim().toUpperCase() : null,
         brandId: data.brandId,
         categoryId: data.categoryId,
         shortDescription:
@@ -496,7 +498,9 @@ export const productsRepository = {
       data: {
         ...(data.name !== undefined && { name: data.name.trim() }),
         ...(data.slug !== undefined && { slug: data.slug.trim().toLowerCase() }),
-        ...(data.sku !== undefined && { sku: data.sku.trim().toUpperCase() }),
+        ...(data.sku !== undefined && {
+          sku: data.sku && data.sku.trim() !== '' ? data.sku.trim().toUpperCase() : null,
+        }),
         ...(data.brandId !== undefined && { brandId: data.brandId }),
         ...(data.categoryId !== undefined && { categoryId: data.categoryId }),
         ...(data.shortDescription !== undefined && {
