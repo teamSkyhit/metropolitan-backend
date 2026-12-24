@@ -1,0 +1,159 @@
+name: Deploy production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Require main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Production deploys only from main
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "Refusing to deploy ${GITHUB_REF}. Production deploys only run from main."
+            exit 1
+          fi
+
+  quality:
+    name: Lint, typecheck, test, build
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: metro_crm_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+
+    env:
+      SHADOW_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/metro_crm_shadow
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Check migrations match schema.prisma
+        run: |
+          PGPASSWORD=postgres psql -h localhost -U postgres -c 'CREATE DATABASE metro_crm_shadow;'
+          npx prisma migrate diff \
+            --from-migrations prisma/migrations \
+            --to-schema-datamodel prisma/schema.prisma \
+            --shadow-database-url "$SHADOW_DATABASE_URL" \
+            --exit-code
+
+      - name: Build
+        run: npm run build
+
+  deploy:
+    name: Deploy to DigitalOcean
+    needs: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DO_SSH_HOST: ${{ secrets.DO_SSH_HOST }}
+      DO_SSH_USER: ${{ secrets.DO_SSH_USER }}
+      DO_SSH_PORT: ${{ secrets.DO_SSH_PORT }}
+      DO_SSH_PRIVATE_KEY: ${{ secrets.DO_SSH_PRIVATE_KEY }}
+      DO_SSH_KNOWN_HOSTS: ${{ secrets.DO_SSH_KNOWN_HOSTS }}
+      DO_DEPLOY_PATH: ${{ secrets.DO_DEPLOY_PATH }}
+      PROD_HEALTH_URL: ${{ secrets.PROD_HEALTH_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        run: |
+          missing=0
+          for name in DO_SSH_HOST DO_SSH_USER DO_SSH_PRIVATE_KEY DO_DEPLOY_PATH; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required secret: $name"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Configure SSH
+        run: |
+          set -euo pipefail
+          port="${DO_SSH_PORT:-22}"
+          echo "DO_SSH_PORT=${port}" >> "$GITHUB_ENV"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DO_SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "${DO_SSH_KNOWN_HOSTS}" ]; then
+            printf '%s\n' "$DO_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$port" -H "$DO_SSH_HOST" >> ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy over SSH
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/deploy_key \
+            -p "$DO_SSH_PORT" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            "${DO_SSH_USER}@${DO_SSH_HOST}" \
+            "DEPLOY_PATH=$(printf '%q' "$DO_DEPLOY_PATH") DEPLOY_SHA=$(printf '%q' "$GITHUB_SHA") bash -s" \
+            < scripts/deploy-production.sh
+
+      - name: Public health check
+        if: env.PROD_HEALTH_URL != ''
+        run: |
+          set -euo pipefail
+          url="$PROD_HEALTH_URL"
+          case "$url" in
+            */api/v1/health) ;;
+            */) url="${url}api/v1/health" ;;
+            *) url="${url}/api/v1/health" ;;
+          esac
+          echo "Checking $url"
+          for attempt in $(seq 1 12); do
+            if body="$(curl -fsS --max-time 10 "$url")"; then
+              if printf '%s' "$body" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+                echo "Public health check passed on attempt $attempt"
+                exit 0
+              fi
+            fi
+            echo "Public health check attempt $attempt/12 failed; retrying in 3s"
+            sleep 3
+          done
+          echo "Public health check failed for $url"
+          exit 1

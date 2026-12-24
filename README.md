@@ -7,6 +7,7 @@ Node.js 22 · Express 5 · TypeScript · PostgreSQL · Prisma · zod
 | -------------------------------------------------- | --------------------------------------------------- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)       | Stack, layout, request pipeline, environments       |
 | [docs/MODULE_STANDARD.md](docs/MODULE_STANDARD.md) | How every module must be built (read before coding) |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)           | Production droplet, GitHub Actions, PM2, releases   |
 | [CONTRIBUTING.md](CONTRIBUTING.md)                 | Branches, commits, pull requests, releases          |
 
 ## Prerequisites
@@ -442,3 +443,9 @@ Staging uses **Railway’s GitHub integration** (no project token / GitHub Actio
 7. After the first successful seed, **remove `SEED_SUPER_ADMIN_PASSWORD`** from Railway variables.
 
 Do not commit seed passwords to git. Account API tokens are not needed for this path.
+
+## Production (DigitalOcean droplet from `main`)
+
+Merges into `main` deploy over SSH with GitHub Actions: CI gates, Node 22 (side by side with the
+droplet's system Node 20), `prisma migrate deploy`, PM2 reload, then `/api/v1/health`. See
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for secrets, one-time droplet setup, and branch protection.
