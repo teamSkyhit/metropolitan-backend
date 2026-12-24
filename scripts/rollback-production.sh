@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Manual production code rollback. Invoked over SSH by
+# .github/workflows/rollback.yml. Does not run db:deploy or db:seed, and does
+# not restore Postgres dumps.
+set -euo pipefail
+shopt -s nullglob
+
+DEPLOY_PATH="${DEPLOY_PATH:?DEPLOY_PATH is required}"
+TARGET_REF="${TARGET_REF:-}"
+HEALTH_RETRIES="${HEALTH_RETRIES:-12}"
+HEALTH_DELAY_SECONDS="${HEALTH_DELAY_SECONDS:-3}"
+APP_NAME="metropolitan-backend"
+LAST_GOOD_FILE=".last-good-sha"
+
+log() {
+  printf '[rollback] %s\n' "$*"
+}
+
+fail() {
+  printf '[rollback] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+is_node_22() {
+  local bin="$1"
+  local version major minor
+  version="$("$bin" -p 'process.versions.node' 2>/dev/null || true)"
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+  if ((major > 22)); then
+    return 0
+  fi
+  ((major == 22 && minor >= 12))
+}
+
+resolve_pm2() {
+  if [[ -n "${PM2_BIN:-}" && -x "$PM2_BIN" ]]; then
+    printf '%s\n' "$PM2_BIN"
+    return
+  fi
+  if command -v pm2 >/dev/null 2>&1; then
+    command -v pm2
+    return
+  fi
+  local candidate
+  for candidate in \
+    "$HOME/.nvm/versions/node/"*/bin/pm2 \
+    /usr/local/bin/pm2 \
+    /usr/bin/pm2; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+  fail "pm2 was not found. Install PM2 for the deploy user and keep pm2-deploy.service running."
+}
+
+load_node_22() {
+  PM2_BIN="$(resolve_pm2)"
+  export PM2_BIN
+
+  if [[ -n "${NODE_BIN:-}" ]]; then
+    [[ -x "$NODE_BIN" ]] || fail "NODE_BIN is set but not executable: $NODE_BIN"
+    is_node_22 "$NODE_BIN" || fail "NODE_BIN must be Node.js >= 22.12 (got $("$NODE_BIN" -v 2>/dev/null || echo unknown))"
+  else
+    export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+    if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+      set +u
+      # shellcheck disable=SC1091
+      . "$NVM_DIR/nvm.sh"
+      nvm use 22 >/dev/null
+      set -u
+    fi
+
+    if command -v node >/dev/null 2>&1 && is_node_22 "$(command -v node)"; then
+      NODE_BIN="$(command -v node)"
+    else
+      local candidate
+      for candidate in "$NVM_DIR/versions/node/"v22.*/bin/node; do
+        if [[ -x "$candidate" ]] && is_node_22 "$candidate"; then
+          NODE_BIN="$candidate"
+        fi
+      done
+    fi
+  fi
+
+  [[ -n "${NODE_BIN:-}" && -x "$NODE_BIN" ]] || fail "Node.js 22 was not found. Install Node 22 with nvm for the deploy user; leave system Node 20 unchanged."
+  is_node_22 "$NODE_BIN" || fail "Refusing to roll back with $("$NODE_BIN" -v) at $NODE_BIN; Metropolitan requires Node.js >= 22.12."
+
+  export NODE_BIN
+  PATH="$(dirname "$NODE_BIN"):$PATH"
+  export PATH
+  hash -r
+
+  local npm_bin
+  npm_bin="$(dirname "$NODE_BIN")/npm"
+  [[ -x "$npm_bin" ]] || fail "npm for Node 22 was not found next to $NODE_BIN"
+
+  log "Using Node $("$NODE_BIN" -v) at $NODE_BIN"
+  log "Using npm $("$npm_bin" -v)"
+  log "Using PM2 at $PM2_BIN"
+}
+
+read_dotenv_value() {
+  local key="$1"
+  "$NODE_BIN" --input-type=module -e '
+    import dotenv from "dotenv";
+    const key = process.argv[1];
+    const parsed = dotenv.config().parsed ?? {};
+    const value = process.env[key] ?? parsed[key] ?? "";
+    process.stdout.write(String(value));
+  ' "$key"
+}
+
+resolve_target_sha() {
+  local current_sha last_good=""
+  current_sha="$(git rev-parse HEAD)"
+
+  log "Fetching origin/main and tags"
+  git fetch --prune origin main --tags
+
+  if [[ -n "$TARGET_REF" ]]; then
+    TARGET_SHA="$(git rev-parse --verify "${TARGET_REF}^{commit}")" || fail "Could not resolve target_ref '$TARGET_REF' to a commit"
+  elif [[ -f "$LAST_GOOD_FILE" ]]; then
+    last_good="$(tr -d '[:space:]' <"$LAST_GOOD_FILE")"
+    [[ -n "$last_good" ]] || fail "$LAST_GOOD_FILE is empty; pass target_ref"
+    TARGET_SHA="$(git rev-parse --verify "${last_good}^{commit}")" || fail "Could not resolve $LAST_GOOD_FILE ($last_good) to a commit"
+    log "Using last known-good SHA from $LAST_GOOD_FILE: $TARGET_SHA"
+  else
+    fail "No target_ref given and $DEPLOY_PATH/$LAST_GOOD_FILE is missing. Pass a commit SHA or tag on main."
+  fi
+
+  git merge-base --is-ancestor "$TARGET_SHA" origin/main || fail "Commit $TARGET_SHA is not on origin/main"
+  if [[ "$TARGET_SHA" == "$current_sha" ]]; then
+    fail "Target SHA $TARGET_SHA is already checked out. Pass a different target_ref to roll back further."
+  fi
+
+  log "Current SHA: $current_sha"
+  log "Rollback target SHA: $TARGET_SHA"
+}
+
+sync_code() {
+  git checkout --force -B main "$TARGET_SHA"
+  git reset --hard "$TARGET_SHA"
+  log "Checked out $(git rev-parse --short HEAD)"
+}
+
+install_and_build() {
+  log "Installing dependencies with Node 22"
+  npm ci
+  log "Building"
+  npm run build
+}
+
+reload_pm2() {
+  export NODE_BIN
+  if "$PM2_BIN" describe "$APP_NAME" >/dev/null 2>&1; then
+    log "Reloading PM2 app $APP_NAME"
+    "$PM2_BIN" startOrReload ecosystem.config.cjs --only "$APP_NAME" --update-env
+  else
+    log "Starting PM2 app $APP_NAME"
+    "$PM2_BIN" start ecosystem.config.cjs --only "$APP_NAME"
+  fi
+  "$PM2_BIN" save
+}
+
+health_check() {
+  local port host url attempt body
+  port="$(read_dotenv_value PORT)"
+  host="$(read_dotenv_value HOST)"
+  port="${port:-5000}"
+  if [[ -z "$host" || "$host" == "0.0.0.0" ]]; then
+    host="127.0.0.1"
+  fi
+  url="http://${host}:${port}/api/v1/health"
+
+  log "Checking $url"
+  for attempt in $(seq 1 "$HEALTH_RETRIES"); do
+    if body="$(curl -fsS --max-time 5 "$url" 2>/dev/null)"; then
+      if printf '%s' "$body" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+        log "Health check passed on attempt $attempt"
+        return 0
+      fi
+    fi
+    log "Health check attempt $attempt/$HEALTH_RETRIES failed; retrying in ${HEALTH_DELAY_SECONDS}s"
+    sleep "$HEALTH_DELAY_SECONDS"
+  done
+
+  "$PM2_BIN" describe "$APP_NAME" || true
+  "$PM2_BIN" logs "$APP_NAME" --lines 80 --nostream || true
+  fail "Service did not become healthy at $url"
+}
+
+load_node_22
+[[ -d "$DEPLOY_PATH" ]] || fail "Deploy path does not exist: $DEPLOY_PATH"
+cd "$DEPLOY_PATH"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "$DEPLOY_PATH is not a git checkout"
+resolve_target_sha
+sync_code
+load_node_22
+install_and_build
+reload_pm2
+health_check
+printf '%s\n' "$TARGET_SHA" >"$DEPLOY_PATH/$LAST_GOOD_FILE"
+log "Recorded last known-good SHA $TARGET_SHA"
+log "Rollback complete. Database migrations were not reversed."

@@ -11,4 +11,7 @@ npm-debug.log*
 .vscode/*
 !.vscode/extensions.json
 uploads/
+.last-good-sha
+metro-do-deploy
+metro-do-deploy.pub
 
