@@ -65,8 +65,10 @@ const envSchema = z
     RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
     /** Requests per window per IP for login / token refresh. */
     RATE_LIMIT_AUTH_MAX: z.coerce.number().int().positive().default(20),
-    /** Submissions per window per IP for public website forms. */
+    /** Submissions per window per IP for public website forms.  */
     RATE_LIMIT_PUBLIC_MAX: z.coerce.number().int().positive().default(10),
+    /** Requests per window per IP for public website catalog read endpoints. */
+    RATE_LIMIT_PUBLIC_CATALOG_MAX: z.coerce.number().int().positive().default(300),
 
     CAPTCHA_PROVIDER: z.enum(['none', 'turnstile', 'recaptcha', 'hcaptcha']).default('none'),
     CAPTCHA_SECRET_KEY: z.string().optional(),
@@ -75,19 +77,87 @@ const envSchema = z
     /** Optional allow-list of hostnames the captcha must have been solved on. */
     CAPTCHA_ALLOWED_HOSTNAMES: commaList.default([]),
     CAPTCHA_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+
+    STORAGE_DRIVER: z.enum(['local', 's3']).default('local'),
+    STORAGE_LOCAL_DIR: z.string().default('uploads'),
+    STORAGE_BASE_URL: z.string().default('/uploads'),
+    S3_BUCKET: z.string().optional(),
+    S3_REGION: z.string().optional(),
+    S3_ENDPOINT: z.string().optional(),
+    S3_PUBLIC_BASE_URL: z.string().optional(),
+    S3_ACCESS_KEY_ID: z.string().optional(),
+    S3_SECRET_ACCESS_KEY: z.string().optional(),
   })
   .superRefine((env, ctx) => {
-    if (env.CAPTCHA_PROVIDER !== 'none' && !env.CAPTCHA_SECRET_KEY) {
+    if (env.CAPTCHA_PROVIDER !== 'none' && env.CAPTCHA_ALLOWED_HOSTNAMES.length === 0) {
       ctx.addIssue({
         code: 'custom',
-        path: ['CAPTCHA_SECRET_KEY'],
-        message: 'CAPTCHA_SECRET_KEY is required when CAPTCHA_PROVIDER is set',
+        path: ['CAPTCHA_ALLOWED_HOSTNAMES'],
+        message: 'CAPTCHA_ALLOWED_HOSTNAMES is required when captcha is enabled',
       });
+    }
+
+    if (env.STORAGE_DRIVER === 's3') {
+      const s3Fields = [
+        ['S3_BUCKET', 'S3_BUCKET is required when STORAGE_DRIVER is s3'],
+        ['S3_REGION', 'S3_REGION is required when STORAGE_DRIVER is s3'],
+        ['S3_ENDPOINT', 'S3_ENDPOINT is required when STORAGE_DRIVER is s3'],
+        ['S3_PUBLIC_BASE_URL', 'S3_PUBLIC_BASE_URL is required when STORAGE_DRIVER is s3'],
+        ['S3_ACCESS_KEY_ID', 'S3_ACCESS_KEY_ID is required when STORAGE_DRIVER is s3'],
+        ['S3_SECRET_ACCESS_KEY', 'S3_SECRET_ACCESS_KEY is required when STORAGE_DRIVER is s3'],
+      ] as const;
+
+      for (const [field, message] of s3Fields) {
+        const val = env[field];
+        if (!val || (typeof val === 'string' && val.trim() === '')) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [field],
+            message,
+          });
+        }
+      }
+
+      if (env.S3_PUBLIC_BASE_URL && env.S3_PUBLIC_BASE_URL.trim() !== '') {
+        try {
+          const parsed = new URL(env.S3_PUBLIC_BASE_URL);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['S3_PUBLIC_BASE_URL'],
+              message: 'S3_PUBLIC_BASE_URL must be a valid HTTP or HTTPS URL',
+            });
+          }
+        } catch {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['S3_PUBLIC_BASE_URL'],
+            message: 'S3_PUBLIC_BASE_URL must be a valid HTTP or HTTPS URL',
+          });
+        }
+      }
     }
 
     if (env.APP_ENV === 'local') return;
 
-    for (const key of ['CORS_ORIGINS', 'PUBLIC_CORS_ORIGINS'] as const) {
+    const lowerSecret = env.JWT_ACCESS_SECRET.toLowerCase();
+    const isWeakSecret =
+      lowerSecret.includes('changeme') ||
+      lowerSecret.includes('change-me') ||
+      lowerSecret.includes('default') ||
+      lowerSecret.includes('password') ||
+      lowerSecret.includes('placeholder') ||
+      lowerSecret.includes('12345678');
+
+    if (isWeakSecret) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['JWT_ACCESS_SECRET'],
+        message: 'JWT_ACCESS_SECRET must not use a weak or default placeholder secret outside local',
+      });
+    }
+
+    for (const key of ['CORS_ORIGINS', 'PUBLIC_CORS_ORIGINS', 'CAPTCHA_ALLOWED_HOSTNAMES'] as const) {
       if (env[key].includes('*')) {
         ctx.addIssue({ code: 'custom', path: [key], message: `${key} must not contain "*" outside local` });
       }
@@ -99,11 +169,11 @@ const envSchema = z
         message: 'CORS_ORIGINS is required outside local',
       });
     }
-    if (env.APP_ENV === 'production' && env.CAPTCHA_PROVIDER === 'none') {
+    if (env.PUBLIC_CORS_ORIGINS.length === 0) {
       ctx.addIssue({
         code: 'custom',
-        path: ['CAPTCHA_PROVIDER'],
-        message: 'A captcha provider is required in production',
+        path: ['PUBLIC_CORS_ORIGINS'],
+        message: 'PUBLIC_CORS_ORIGINS is required outside local',
       });
     }
   });
@@ -131,7 +201,7 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     isProduction: env.NODE_ENV === 'production',
     isTest: env.NODE_ENV === 'test',
     isLocal: env.APP_ENV === 'local',
-    apiDocsEnabled: env.API_DOCS_ENABLED ?? env.APP_ENV !== 'production',
+    apiDocsEnabled: env.APP_ENV === 'production' ? false : (env.API_DOCS_ENABLED ?? true),
   });
 }
 

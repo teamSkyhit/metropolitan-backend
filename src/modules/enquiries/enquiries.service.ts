@@ -1,8 +1,14 @@
 import { AppError } from '../../shared/errors';
 import { buildPaginationMeta, type Paginated } from '../../shared/http';
+import { productsService } from '../products';
 import { usersService } from '../users';
 import {
+  enquiriesDashboardQueryService,
+  type EnquiriesDashboardRecentItem,
+} from './enquiries-dashboard-query.service';
+import {
   enquiriesRepository,
+  type EnquiryCreateLineItemData,
   type EnquiryDetailRecord,
   type EnquirySummaryRecord,
   type StatusUpdate,
@@ -11,6 +17,8 @@ import {
   EnquiriesErrorCode,
   EnquiryStatus,
   type ChangeStatusBody,
+  type DashboardRecentEnquiryDto,
+  type EnquiryDashboardDto,
   type EnquiryDetailDto,
   type EnquirySummaryDto,
   type FollowUpDto,
@@ -18,6 +26,8 @@ import {
   type SubmitEnquiryBody,
   type SubmitEnquiryResponse,
 } from './enquiries.schema';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /**
  * Sales pipeline. `NEW` and `ASSIGNED` are driven by assignment; every other
@@ -51,6 +61,18 @@ function toSummary(record: EnquirySummaryRecord): EnquirySummaryDto {
     lineItemCount: record._count.lineItems,
     createdAt: record.createdAt.toISOString(),
     updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+function toRecentDto(record: EnquiriesDashboardRecentItem): DashboardRecentEnquiryDto {
+  return {
+    id: record.id,
+    name: record.name,
+    company: record.company,
+    status: record.status,
+    assignedTo: record.assignedTo,
+    itemCount: record.itemCount,
+    createdAt: record.createdAt,
   };
 }
 
@@ -102,7 +124,61 @@ const concurrentUpdate = () =>
 
 export const enquiriesService = {
   async submit(input: SubmitEnquiryBody, sourceIp: string | undefined): Promise<SubmitEnquiryResponse> {
-    const created = await enquiriesRepository.create(input, sourceIp);
+    const { items, lineItems, ...fields } = input;
+
+    let resolvedLineItems: EnquiryCreateLineItemData[];
+
+    if (items && items.length > 0) {
+      // Check for duplicate product IDs
+      const seenProductIds = new Set<string>();
+      for (const item of items) {
+        if (seenProductIds.has(item.productId)) {
+          throw AppError.badRequest(
+            `Duplicate product in quote items: ${item.productId}`,
+            EnquiriesErrorCode.DUPLICATE_PRODUCT,
+            { productId: item.productId }
+          );
+        }
+        seenProductIds.add(item.productId);
+      }
+
+      // Validate all product IDs are valid UUIDs
+      for (const item of items) {
+        if (!UUID_REGEX.test(item.productId)) {
+          throw AppError.badRequest(
+            `Product not found: ${item.productId}`,
+            EnquiriesErrorCode.PRODUCT_NOT_FOUND,
+            { productId: item.productId }
+          );
+        }
+      }
+
+      const snapshotMap = await productsService.validateForQuote(items.map((i) => i.productId));
+
+      resolvedLineItems = items.map((item) => {
+        const snapshot = snapshotMap.get(item.productId)!;
+        return {
+          productId: item.productId,
+          productIdRef: snapshot.id,
+          sku: snapshot.sku ?? 'SKU-PENDING',
+          productName: snapshot.name,
+          quantity: item.quantity,
+        };
+      });
+    } else if (lineItems && lineItems.length > 0) {
+      // Legacy support: if line items are provided, preserve legacy string in productId and never create unvalidated FK references
+      resolvedLineItems = lineItems.map((item) => ({
+        productId: item.productId,
+        productIdRef: null,
+        sku: item.sku ?? 'SKU-PENDING',
+        productName: item.productName ?? null,
+        quantity: item.quantity,
+      }));
+    } else {
+      throw AppError.badRequest('At least one item is required', EnquiriesErrorCode.ITEMS_REQUIRED);
+    }
+
+    const created = await enquiriesRepository.create(fields, resolvedLineItems, sourceIp);
     return { id: created.id, status: created.status, createdAt: created.createdAt.toISOString() };
   },
 
@@ -186,5 +262,30 @@ export const enquiriesService = {
   async softDelete(id: string, actorId: string): Promise<void> {
     await getRecord(id);
     await enquiriesRepository.softDelete(id, actorId);
+  },
+
+  async getDashboard(recentLimit = 10): Promise<EnquiryDashboardDto> {
+    const [summary, recentRecords] = await Promise.all([
+      enquiriesDashboardQueryService.getSummary({}),
+      enquiriesDashboardQueryService.getRecent(recentLimit),
+    ]);
+    return {
+      counts: {
+        total: summary.totalEnquiries,
+        new: summary.new,
+        assigned: summary.assigned,
+        contacted: summary.contacted,
+        quotationSent: summary.quotationSent,
+        negotiation: summary.negotiation,
+        closedWon: summary.closedWon,
+        closedLost: summary.closedLost,
+      },
+      recentEnquiries: recentRecords.map(toRecentDto),
+    };
+  },
+
+  async getRecent(limit = 10): Promise<DashboardRecentEnquiryDto[]> {
+    const records = await enquiriesDashboardQueryService.getRecent(limit);
+    return records.map(toRecentDto);
   },
 };

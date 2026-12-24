@@ -42,7 +42,8 @@ Use the module name as the scope.
 
 1. Open a PR `develop → main` titled `release: vX.Y.Z`, listing the changes and any deployment notes
    (migrations, new env vars).
-2. After merge, tag `main` with `vX.Y.Z` and deploy.
+2. After merge, GitHub Actions deploys `main` to the production droplet (see
+   [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)). Tag `main` with `vX.Y.Z` after the deploy is healthy.
 3. Hotfixes: branch from `main`, PR into `main`, then merge `main` back into `develop`.
 
 ## Local setup

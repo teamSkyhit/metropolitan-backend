@@ -72,5 +72,9 @@ export default tseslint.config(
   {
     files: ['tests/**/*.ts', 'scripts/**/*.ts', 'prisma/**/*.ts'],
     rules: { 'no-console': 'off', '@typescript-eslint/no-non-null-assertion': 'off' },
+  },
+  {
+    files: ['ecosystem.config.cjs'],
+    rules: { '@typescript-eslint/no-require-imports': 'off' },
   }
 );

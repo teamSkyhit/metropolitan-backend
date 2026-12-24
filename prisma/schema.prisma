@@ -20,6 +20,7 @@ datasource db {
 enum Role {
   SUPER_ADMIN
   SALES_MANAGER
+  CRM_USER
 }
 
 model User {
@@ -47,6 +48,8 @@ model User {
   assignedEnquiries    Enquiry[]             @relation("EnquiryAssignee")
   enquiryFollowUps     EnquiryFollowUp[]
   enquiryStatusChanges EnquiryStatusChange[]
+  uploadedMedia        Media[]               @relation("MediaUploader")
+  notifications        Notification[]        @relation("UserNotifications")
 
   @@index([role])
   @@index([deletedAt, createdAt])
@@ -121,19 +124,22 @@ model Enquiry {
 }
 
 model EnquiryLineItem {
-  id          String   @id @default(uuid()) @db.Uuid
-  enquiryId   String   @map("enquiry_id") @db.Uuid
-  productId   String   @map("product_id") @db.VarChar(100)
-  sku         String   @db.VarChar(100)
-  productName String?  @map("product_name") @db.VarChar(200)
-  quantity    Int
+  id           String   @id @default(uuid()) @db.Uuid
+  enquiryId    String   @map("enquiry_id") @db.Uuid
+  productId    String   @map("product_id") @db.VarChar(100)
+  productIdRef String?  @map("product_id_ref") @db.Uuid
+  sku          String   @db.VarChar(100)
+  productName  String?  @map("product_name") @db.VarChar(200)
+  quantity     Int
   /// Order in which the customer listed the items (0-based).
-  position    Int      @default(0)
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  position     Int      @default(0)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  enquiry Enquiry @relation(fields: [enquiryId], references: [id], onDelete: Restrict)
+  enquiry Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Restrict)
+  product Product? @relation(fields: [productIdRef], references: [id], onDelete: SetNull)
 
   @@index([enquiryId])
+  @@index([productIdRef])
   @@index([sku])
   @@map("enquiry_line_items")
 }
@@ -171,3 +177,396 @@ model EnquiryStatusChange {
   @@index([changedById])
   @@map("enquiry_status_changes")
 }
+
+/// Product brand representation.
+model Brand {
+  id          String    @id @default(uuid()) @db.Uuid
+  name        String    @db.VarChar(100)
+  nameKey     String    @unique @map("name_key") @db.VarChar(100)
+  slug        String    @unique @db.VarChar(120)
+  description String?   @db.VarChar(2000)
+  logoUrl     String?   @map("logo_url") @db.VarChar(500)
+  bannerUrl   String?   @map("banner_url") @db.VarChar(500)
+  isActive    Boolean   @default(true) @map("is_active")
+  sortOrder   Int       @default(0) @map("sort_order")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  products Product[]
+
+  @@index([deletedAt, sortOrder, name])
+  @@index([deletedAt, isActive])
+  @@index([name])
+  @@map("brands")
+}
+
+/// Product category representation.
+model Category {
+  id            String    @id @default(uuid()) @db.Uuid
+  name          String    @db.VarChar(100)
+  nameKey       String    @unique @map("name_key") @db.VarChar(100)
+  slug          String    @unique @db.VarChar(120)
+  imageUrl      String?   @map("image_url") @db.VarChar(500)
+  imageMediaId  String?   @map("image_media_id") @db.Uuid
+  bannerUrl     String?   @map("banner_url") @db.VarChar(500)
+  bannerMediaId String?   @map("banner_media_id") @db.Uuid
+  icon          String?   @db.VarChar(100)
+  description   String?   @db.VarChar(2000)
+  isActive      Boolean   @default(true) @map("is_active")
+  sortOrder     Int       @default(0) @map("sort_order")
+  parentId      String?   @map("parent_id") @db.Uuid
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById   String?   @map("created_by_id") @db.Uuid
+  updatedById   String?   @map("updated_by_id") @db.Uuid
+
+  parent      Category?  @relation("CategoryParent", fields: [parentId], references: [id], onDelete: Restrict)
+  children    Category[] @relation("CategoryParent")
+  products    Product[]
+  imageMedia  Media?     @relation("CategoryImageMedia", fields: [imageMediaId], references: [id], onDelete: SetNull)
+  bannerMedia Media?     @relation("CategoryBannerMedia", fields: [bannerMediaId], references: [id], onDelete: SetNull)
+
+  @@index([deletedAt, sortOrder, name])
+  @@index([deletedAt, isActive])
+  @@index([deletedAt, createdAt])
+  @@index([parentId])
+  @@index([imageMediaId])
+  @@index([bannerMediaId])
+  @@index([name])
+  @@map("categories")
+}
+
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+}
+
+/// Product representation.
+model Product {
+  id               String        @id @default(uuid()) @db.Uuid
+  name             String        @db.VarChar(200)
+  slug             String        @unique @db.VarChar(120)
+  sku              String?       @unique @db.VarChar(100)
+  brandId          String        @map("brand_id") @db.Uuid
+  categoryId       String        @map("category_id") @db.Uuid
+  shortDescription String?       @map("short_description") @db.VarChar(500)
+  description      String?       @db.Text
+  overview         String?       @db.Text
+  series           String?       @db.VarChar(100)
+  price            Decimal?      @db.Decimal(12, 2)
+  priceVisibility  Boolean       @default(true) @map("price_visibility")
+  status           ProductStatus @default(DRAFT)
+  hotDeal          Boolean       @default(false) @map("hot_deal")
+  imageUrl         String?       @map("image_url") @db.VarChar(500)
+  specifications   Json?         @db.JsonB
+  metaTitle        String?       @map("meta_title") @db.VarChar(200)
+  metaDescription  String?       @map("meta_description") @db.VarChar(500)
+  metaKeywords     String?       @map("meta_keywords") @db.VarChar(500)
+  canonicalUrl     String?       @map("canonical_url") @db.VarChar(500)
+  ogImageUrl       String?       @map("og_image_url") @db.VarChar(500)
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt        DateTime?     @map("deleted_at") @db.Timestamptz(3)
+  createdById      String?       @map("created_by_id") @db.Uuid
+  updatedById      String?       @map("updated_by_id") @db.Uuid
+
+  brand               Brand                   @relation(fields: [brandId], references: [id], onDelete: Restrict)
+  category            Category                @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  galleryImages       ProductGalleryImage[]
+  videos              ProductVideo[]
+  documents           ProductDocument[]
+  features            ProductFeature[]
+  keyBenefits         ProductKeyBenefit[]
+  relatedProducts     ProductRelatedProduct[] @relation("ProductRelatedTo")
+  relatedFromProducts ProductRelatedProduct[] @relation("ProductRelatedFrom")
+  enquiryLineItems    EnquiryLineItem[]
+
+  @@index([brandId])
+  @@index([categoryId])
+  @@index([status])
+  @@index([hotDeal])
+  @@index([deletedAt, createdAt])
+  @@index([name])
+  @@map("products")
+}
+
+/// Product feature item (ordered, dynamic features for product detail).
+model ProductFeature {
+  id          String    @id @default(uuid()) @db.Uuid
+  productId   String    @map("product_id") @db.Uuid
+  icon        String    @db.VarChar(100)
+  title       String    @db.VarChar(200)
+  description String    @db.VarChar(2000)
+  sortOrder   Int       @default(0) @map("sort_order")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([productId, deletedAt, sortOrder])
+  @@index([deletedAt, createdAt])
+  @@map("product_features")
+}
+
+/// Product key benefit item (ordered, dynamic benefits for product detail).
+model ProductKeyBenefit {
+  id          String    @id @default(uuid()) @db.Uuid
+  productId   String    @map("product_id") @db.Uuid
+  icon        String    @db.VarChar(100)
+  title       String    @db.VarChar(200)
+  description String    @db.VarChar(2000)
+  sortOrder   Int       @default(0) @map("sort_order")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([productId, deletedAt, sortOrder])
+  @@index([deletedAt, createdAt])
+  @@map("product_key_benefits")
+}
+
+/// Product to related product relationship.
+model ProductRelatedProduct {
+  id               String   @id @default(uuid()) @db.Uuid
+  productId        String   @map("product_id") @db.Uuid
+  relatedProductId String   @map("related_product_id") @db.Uuid
+  sortOrder        Int      @default(0) @map("sort_order")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  product        Product @relation("ProductRelatedTo", fields: [productId], references: [id], onDelete: Restrict)
+  relatedProduct Product @relation("ProductRelatedFrom", fields: [relatedProductId], references: [id], onDelete: Restrict)
+
+  @@unique([productId, relatedProductId])
+  @@index([productId, sortOrder])
+  @@index([relatedProductId])
+  @@map("product_related_products")
+}
+
+/// Product gallery image (maximum 5 active images per product).
+model ProductGalleryImage {
+  id          String    @id @default(uuid()) @db.Uuid
+  productId   String    @map("product_id") @db.Uuid
+  mediaId     String    @map("media_id") @db.Uuid
+  sortOrder   Int       @default(0) @map("sort_order")
+  isPrimary   Boolean   @default(false) @map("is_primary")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  media   Media   @relation(fields: [mediaId], references: [id], onDelete: Restrict)
+
+  @@index([productId, deletedAt, sortOrder])
+  @@index([mediaId])
+  @@index([deletedAt, createdAt])
+  @@map("product_gallery_images")
+}
+
+/// Product PDF document (maximum 3 active documents per product).
+model ProductDocument {
+  id               String    @id @default(uuid()) @db.Uuid
+  productId        String    @map("product_id") @db.Uuid
+  mediaId          String    @map("media_id") @db.Uuid
+  title            String    @db.VarChar(200)
+  originalFileName String?   @map("original_file_name") @db.VarChar(255)
+  sortOrder        Int       @default(0) @map("sort_order")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById      String?   @map("created_by_id") @db.Uuid
+  updatedById      String?   @map("updated_by_id") @db.Uuid
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  media   Media   @relation(fields: [mediaId], references: [id], onDelete: Restrict)
+
+  @@index([productId, deletedAt, sortOrder])
+  @@index([mediaId])
+  @@index([deletedAt, createdAt])
+  @@map("product_documents")
+}
+
+/// Product video (maximum 2 active videos per product).
+model ProductVideo {
+  id          String    @id @default(uuid()) @db.Uuid
+  productId   String    @map("product_id") @db.Uuid
+  mediaId     String    @map("media_id") @db.Uuid
+  title       String?   @db.VarChar(200)
+  sortOrder   Int       @default(0) @map("sort_order")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  media   Media   @relation(fields: [mediaId], references: [id], onDelete: Restrict)
+
+  @@index([productId, deletedAt, sortOrder])
+  @@index([mediaId])
+  @@index([deletedAt, createdAt])
+  @@map("product_videos")
+}
+
+/// Uploaded media asset tracked in CRM Media Library.
+model Media {
+  id           String    @id @default(uuid()) @db.Uuid
+  fileName     String    @map("file_name") @db.VarChar(255)
+  storageKey   String    @map("storage_key") @db.VarChar(500)
+  publicUrl    String    @map("public_url") @db.VarChar(500)
+  mimeType     String    @map("mime_type") @db.VarChar(100)
+  fileSize     Int       @map("file_size")
+  uploadedById String?   @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById  String?   @map("created_by_id") @db.Uuid
+  updatedById  String?   @map("updated_by_id") @db.Uuid
+
+  uploadedBy             User?                  @relation("MediaUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  productGalleryImages   ProductGalleryImage[]
+  productVideos          ProductVideo[]
+  productDocuments       ProductDocument[]
+  categoryImages         Category[]             @relation("CategoryImageMedia")
+  categoryBanners        Category[]             @relation("CategoryBannerMedia")
+  industrialCapabilities IndustrialCapability[] @relation("IndustrialCapabilityImageMedia")
+
+  @@index([deletedAt, createdAt])
+  @@index([fileName])
+  @@index([mimeType])
+  @@index([publicUrl])
+  @@map("media")
+}
+
+/// Industrial Capability segment representation for public website and CRM management.
+model IndustrialCapability {
+  id               String    @id @default(uuid()) @db.Uuid
+  number           String?   @db.VarChar(20)
+  title            String    @db.VarChar(200)
+  slug             String    @unique @db.VarChar(120)
+  imageUrl         String?   @map("image_url") @db.VarChar(500)
+  imageMediaId     String?   @map("image_media_id") @db.Uuid
+  icon             String?   @db.VarChar(100)
+  shortDescription String?   @map("short_description") @db.VarChar(500)
+  description      String?   @db.Text
+  typicalProducts  Json      @default("[]") @map("typical_products") @db.JsonB
+  sortOrder        Int       @default(0) @map("sort_order")
+  isActive         Boolean   @default(true) @map("is_active")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById      String?   @map("created_by_id") @db.Uuid
+  updatedById      String?   @map("updated_by_id") @db.Uuid
+
+  imageMedia Media? @relation("IndustrialCapabilityImageMedia", fields: [imageMediaId], references: [id], onDelete: SetNull)
+
+  @@index([deletedAt, sortOrder, title])
+  @@index([deletedAt, isActive])
+  @@index([imageMediaId])
+  @@map("industrial_capabilities")
+}
+
+/// Dedicated singleton section settings for Industrial Capabilities on public website & CRM.
+model IndustrialCapabilitySettings {
+  id          String    @id @default(uuid()) @db.Uuid
+  eyebrow     String?   @default("OUR INDUSTRIAL CAPABILITIES") @db.VarChar(100)
+  title       String?   @default("SIX CORE SEGMENTS") @db.VarChar(200)
+  description String?   @default("") @db.VarChar(1000)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@map("industrial_capability_settings")
+}
+
+enum ContactStatus {
+  NEW
+  READ
+  ARCHIVED
+}
+
+/// A contact form submission from the public website.
+model ContactSubmission {
+  id        String        @id @default(uuid()) @db.Uuid
+  name      String        @db.VarChar(100)
+  email     String        @db.VarChar(254)
+  mobile    String?       @db.VarChar(20)
+  company   String?       @db.VarChar(150)
+  subject   String?       @db.VarChar(200)
+  message   String        @db.VarChar(2000)
+  pageUrl   String?       @map("page_url") @db.VarChar(500)
+  status    ContactStatus @default(NEW)
+  sourceIp  String?       @map("source_ip") @db.VarChar(64)
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime?     @map("deleted_at") @db.Timestamptz(3)
+  createdById String?       @map("created_by_id") @db.Uuid
+  updatedById String?       @map("updated_by_id") @db.Uuid
+
+  @@index([status])
+  @@index([deletedAt, createdAt])
+  @@index([email])
+  @@index([name])
+  @@map("contact_submissions")
+}
+
+/// In-app notification for CRM users.
+model Notification {
+  id              String    @id @default(uuid()) @db.Uuid
+  recipientUserId String    @map("recipient_user_id") @db.Uuid
+  type            String    @db.VarChar(50)
+  title           String    @db.VarChar(200)
+  message         String    @db.VarChar(2000)
+  readAt          DateTime? @map("read_at") @db.Timestamptz(3)
+  entityType      String?   @map("entity_type") @db.VarChar(50)
+  entityId        String?   @map("entity_id") @db.Uuid
+  idempotencyKey  String?   @unique @map("idempotency_key") @db.VarChar(128)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById     String?   @map("created_by_id") @db.Uuid
+  updatedById     String?   @map("updated_by_id") @db.Uuid
+
+  recipient User @relation("UserNotifications", fields: [recipientUserId], references: [id], onDelete: Restrict)
+
+  @@index([recipientUserId, deletedAt, createdAt])
+  @@index([recipientUserId, deletedAt, readAt, createdAt])
+  @@map("notifications")
+}
+
+/// Homepage section representation for public website and CRM CMS management.
+/// Single-instance active sections (HERO, FEATURED_PRODUCTS, FEATURED_CATEGORIES, FEATURED_BRANDS)
+/// are constrained atomically via PostgreSQL partial unique index: homepage_sections_single_instance_active_idx.
+model HomepageSection {
+  id          String    @id @default(uuid()) @db.Uuid
+  type        String    @db.VarChar(50)
+  title       String?   @db.VarChar(200)
+  subtitle    String?   @db.VarChar(500)
+  content     Json      @db.JsonB
+  sortOrder   Int       @default(0) @map("sort_order")
+  isActive    Boolean   @default(true) @map("is_active")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  createdById String?   @map("created_by_id") @db.Uuid
+  updatedById String?   @map("updated_by_id") @db.Uuid
+
+  @@index([deletedAt, isActive, sortOrder])
+  @@index([deletedAt, sortOrder])
+  @@index([deletedAt, type])
+  @@map("homepage_sections")
+}
+

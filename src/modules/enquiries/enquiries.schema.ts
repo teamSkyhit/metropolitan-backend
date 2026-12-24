@@ -1,4 +1,3 @@
-import { EnquiryStatus } from '@prisma/client';
 import { z } from 'zod';
 import {
   dateRangeFields,
@@ -7,13 +6,41 @@ import {
   withDateRangeCheck,
 } from '../../shared/http';
 
-export { EnquiryStatus };
+export const EnquiryStatus = {
+  NEW: 'NEW',
+  ASSIGNED: 'ASSIGNED',
+  CONTACTED: 'CONTACTED',
+  QUOTATION_SENT: 'QUOTATION_SENT',
+  NEGOTIATION: 'NEGOTIATION',
+  CLOSED_WON: 'CLOSED_WON',
+  CLOSED_LOST: 'CLOSED_LOST',
+} as const;
+
+export type EnquiryStatus = (typeof EnquiryStatus)[keyof typeof EnquiryStatus];
+
+export const ENQUIRY_STATUSES = [
+  'NEW',
+  'ASSIGNED',
+  'CONTACTED',
+  'QUOTATION_SENT',
+  'NEGOTIATION',
+  'CLOSED_WON',
+  'CLOSED_LOST',
+] as const;
+
+export const enquiryStatusEnum = z.enum(ENQUIRY_STATUSES);
 
 export const EnquiriesErrorCode = {
   INVALID_STATUS_TRANSITION: 'ENQUIRY_INVALID_STATUS_TRANSITION',
   CLOSED: 'ENQUIRY_CLOSED',
   ASSIGNEE_UNAVAILABLE: 'ENQUIRY_ASSIGNEE_UNAVAILABLE',
   CONCURRENT_UPDATE: 'ENQUIRY_CONCURRENT_UPDATE',
+  ITEMS_REQUIRED: 'QUOTE_ITEMS_REQUIRED',
+  TOO_MANY_ITEMS: 'QUOTE_TOO_MANY_ITEMS',
+  INVALID_QUANTITY: 'INVALID_QUOTE_QUANTITY',
+  PRODUCT_NOT_FOUND: 'QUOTE_PRODUCT_NOT_FOUND',
+  PRODUCT_UNAVAILABLE: 'QUOTE_PRODUCT_UNAVAILABLE',
+  DUPLICATE_PRODUCT: 'DUPLICATE_QUOTE_PRODUCT',
 } as const;
 
 export const MAX_LINE_ITEMS = 50;
@@ -39,9 +66,18 @@ const mobileSchema = z
   }, 'Mobile number must have 7 to 15 digits')
   .meta({ example: '+91 98765 43210' });
 
+export const quoteItemInputSchema = z.object({
+  productId: z.uuid('Product ID must be a valid UUID'),
+  quantity: z
+    .number({ error: 'Quantity must be an integer' })
+    .int('Quantity must be an integer')
+    .min(1, 'Quantity must be at least 1')
+    .max(MAX_QUANTITY, 'Quantity cannot exceed 1,000,000'),
+});
+
 const lineItemInputSchema = z.object({
   productId: z.string().trim().min(1).max(100),
-  sku: z.string().trim().min(1).max(100),
+  sku: z.string().trim().min(1).max(100).optional(),
   productName: optionalText(200),
   quantity: z.number().int().min(1).max(MAX_QUANTITY),
 });
@@ -58,7 +94,12 @@ export const submitEnquiryBodySchema = z
     state: optionalText(100),
     country: optionalText(100),
     message: optionalText(2000),
-    lineItems: z.array(lineItemInputSchema).min(1).max(MAX_LINE_ITEMS),
+    items: z.array(quoteItemInputSchema).min(1).max(MAX_LINE_ITEMS).optional(),
+    lineItems: z.array(lineItemInputSchema).min(1).max(MAX_LINE_ITEMS).optional(),
+  })
+  .refine((body) => (body.items && body.items.length > 0) || (body.lineItems && body.lineItems.length > 0), {
+    message: 'At least one quote item or line item is required',
+    path: ['items'],
   })
   .meta({ id: 'SubmitEnquiryRequest' });
 
@@ -172,6 +213,44 @@ export const enquiryDetailSchema = enquirySummarySchema
   })
   .meta({ id: 'EnquiryDetail' });
 
+// ── Dashboard ─────────────────────────────────────────────────────────────────
+
+export const dashboardRecentEnquirySchema = z
+  .object({
+    id: z.uuid(),
+    name: z.string(),
+    company: z.string().nullable(),
+    status: z.enum(EnquiryStatus),
+    assignedTo: personSchema.nullable(),
+    itemCount: z.number().int().min(0),
+    createdAt: z.iso.datetime(),
+  })
+  .meta({ id: 'DashboardRecentEnquiry' });
+
+export const enquiryDashboardCountsSchema = z
+  .object({
+    total: z.number().int(),
+    new: z.number().int(),
+    assigned: z.number().int(),
+    contacted: z.number().int(),
+    quotationSent: z.number().int(),
+    negotiation: z.number().int(),
+    closedWon: z.number().int(),
+    closedLost: z.number().int(),
+  })
+  .meta({ id: 'EnquiryDashboardCounts' });
+
+export const enquiryDashboardSchema = z
+  .object({
+    counts: enquiryDashboardCountsSchema,
+    recentEnquiries: z.array(dashboardRecentEnquirySchema),
+  })
+  .meta({ id: 'EnquiryDashboard' });
+
+export const recentEnquiriesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(20).default(10).optional(),
+});
+
 export type SubmitEnquiryBody = z.infer<typeof submitEnquiryBodySchema>;
 export type SubmitEnquiryResponse = z.infer<typeof submitEnquiryResponseSchema>;
 export type ListEnquiriesQuery = z.infer<typeof listEnquiriesQuerySchema>;
@@ -179,3 +258,7 @@ export type ChangeStatusBody = z.infer<typeof changeStatusBodySchema>;
 export type EnquirySummaryDto = z.infer<typeof enquirySummarySchema>;
 export type EnquiryDetailDto = z.infer<typeof enquiryDetailSchema>;
 export type FollowUpDto = z.infer<typeof followUpSchema>;
+export type DashboardRecentEnquiryDto = z.infer<typeof dashboardRecentEnquirySchema>;
+export type EnquiryDashboardCountsDto = z.infer<typeof enquiryDashboardCountsSchema>;
+export type EnquiryDashboardDto = z.infer<typeof enquiryDashboardSchema>;
+export type RecentEnquiriesQuery = z.infer<typeof recentEnquiriesQuerySchema>;

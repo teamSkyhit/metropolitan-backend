@@ -1,4 +1,4 @@
-import { type EnquiryStatus, type Prisma } from '@prisma/client';
+import { type EnquiryStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { notDeleted, softDeleteData, updatedBy } from '../../shared/database/soft-delete';
 import { toDateRangeFilter, toSkipTake } from '../../shared/http';
@@ -19,8 +19,19 @@ const detailInclude = {
   _count: { select: { lineItems: true } },
 } satisfies Prisma.EnquiryInclude;
 
+const recentSelect = {
+  id: true,
+  name: true,
+  company: true,
+  status: true,
+  assignedTo: person,
+  createdAt: true,
+  _count: { select: { lineItems: true } },
+} as const;
+
 export type EnquirySummaryRecord = Prisma.EnquiryGetPayload<{ include: typeof summaryInclude }>;
 export type EnquiryDetailRecord = Prisma.EnquiryGetPayload<{ include: typeof detailInclude }>;
+export type RecentEnquiryRecord = Prisma.EnquiryGetPayload<{ select: typeof recentSelect }>;
 
 export interface StatusUpdate {
   from: EnquiryStatus;
@@ -47,13 +58,21 @@ function buildWhere(query: ListEnquiriesQuery): Prisma.EnquiryWhereInput {
   return where;
 }
 
+export interface EnquiryCreateLineItemData {
+  productId: string;
+  productIdRef?: string | null;
+  sku: string;
+  productName?: string | null;
+  quantity: number;
+}
+
 export const enquiriesRepository = {
   /** Creates the enquiry, its line items and the initial status entry atomically. */
   create(
-    input: SubmitEnquiryBody,
+    fields: Omit<SubmitEnquiryBody, 'items' | 'lineItems'>,
+    lineItems: EnquiryCreateLineItemData[],
     sourceIp: string | undefined
   ): Promise<{ id: string; status: EnquiryStatus; createdAt: Date }> {
-    const { lineItems, ...fields } = input;
     return prisma.enquiry.create({
       data: {
         ...fields,
@@ -160,5 +179,111 @@ export const enquiriesRepository = {
 
   async softDelete(id: string, actorId: string): Promise<void> {
     await prisma.enquiry.update({ where: { id }, data: softDeleteData(actorId) });
+  },
+
+  async getDashboardSummary(range: { from?: string; to?: string }): Promise<{
+    totalEnquiries: number;
+    unassigned: number;
+    countsByStatus: Record<EnquiryStatus, number>;
+  }> {
+    const createdAt = toDateRangeFilter(range);
+    const where: Prisma.EnquiryWhereInput = {
+      ...notDeleted,
+      ...(createdAt && { createdAt }),
+    };
+    const [countsByStatus, totalEnquiries, unassigned] = await prisma.$transaction([
+      prisma.enquiry.groupBy({
+        by: ['status'],
+        where,
+        _count: { status: true },
+        orderBy: { status: 'asc' },
+      }),
+      prisma.enquiry.count({ where }),
+      prisma.enquiry.count({ where: { ...where, assignedToId: null } }),
+    ]);
+
+    const countMap: Record<EnquiryStatus, number> = {
+      NEW: 0,
+      ASSIGNED: 0,
+      CONTACTED: 0,
+      QUOTATION_SENT: 0,
+      NEGOTIATION: 0,
+      CLOSED_WON: 0,
+      CLOSED_LOST: 0,
+    };
+
+    for (const group of countsByStatus) {
+      const statusCount =
+        group._count && typeof group._count === 'object' && 'status' in group._count
+          ? (group._count.status as number)
+          : 0;
+      countMap[group.status] = statusCount;
+    }
+
+    return { totalEnquiries, unassigned, countsByStatus: countMap };
+  },
+
+  async getDashboardTrends(
+    range: { from?: string; to?: string },
+    groupBy: 'day' | 'week' | 'month'
+  ): Promise<{ period: string; count: number }[]> {
+    const createdAt = toDateRangeFilter(range);
+    const conditions: Prisma.Sql[] = [Prisma.sql`"deleted_at" IS NULL`];
+    if (createdAt?.gte) {
+      conditions.push(Prisma.sql`"created_at" >= ${createdAt.gte}`);
+    }
+    if (createdAt?.lte) {
+      conditions.push(Prisma.sql`"created_at" <= ${createdAt.lte}`);
+    }
+    const whereSql = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
+
+    let querySql: Prisma.Sql;
+    switch (groupBy) {
+      case 'month':
+        querySql = Prisma.sql`
+          SELECT
+            TO_CHAR(DATE_TRUNC('month', "created_at" AT TIME ZONE 'UTC'), 'YYYY-MM') AS period,
+            COUNT(*)::int AS count
+          FROM "enquiries"
+          ${whereSql}
+          GROUP BY DATE_TRUNC('month', "created_at" AT TIME ZONE 'UTC')
+          ORDER BY DATE_TRUNC('month', "created_at" AT TIME ZONE 'UTC') ASC
+        `;
+        break;
+      case 'week':
+        querySql = Prisma.sql`
+          SELECT
+            TO_CHAR(DATE_TRUNC('week', "created_at" AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS period,
+            COUNT(*)::int AS count
+          FROM "enquiries"
+          ${whereSql}
+          GROUP BY DATE_TRUNC('week', "created_at" AT TIME ZONE 'UTC')
+          ORDER BY DATE_TRUNC('week', "created_at" AT TIME ZONE 'UTC') ASC
+        `;
+        break;
+      case 'day':
+      default:
+        querySql = Prisma.sql`
+          SELECT
+            TO_CHAR(DATE_TRUNC('day', "created_at" AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS period,
+            COUNT(*)::int AS count
+          FROM "enquiries"
+          ${whereSql}
+          GROUP BY DATE_TRUNC('day', "created_at" AT TIME ZONE 'UTC')
+          ORDER BY DATE_TRUNC('day', "created_at" AT TIME ZONE 'UTC') ASC
+        `;
+        break;
+    }
+
+    return prisma.$queryRaw<{ period: string; count: number }[]>(querySql);
+  },
+
+  findDashboardRecent(limit = 10): Promise<RecentEnquiryRecord[]> {
+    return prisma.enquiry.findMany({
+      where: notDeleted,
+      select: recentSelect,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit,
+    });
   },
 };
