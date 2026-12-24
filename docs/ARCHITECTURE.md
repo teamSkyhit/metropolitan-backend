@@ -101,7 +101,8 @@ boot only — no GitHub Actions deploy token is required.
 Production deploys from `main` to the DigitalOcean droplet with GitHub Actions
 ([docs/DEPLOYMENT.md](DEPLOYMENT.md)). The droplet keeps system Node 20 for other apps; Metropolitan
 runs on a side-by-side Node 22 interpreter under PM2 as a **single** fork instance. Routine deploys
-apply `prisma migrate deploy` and do not run `db:seed`.
+apply `prisma migrate deploy` and do not run `db:seed`. A failed post-deploy health check rolls the
+application code back; database dumps are restored manually.
 
 ## Object Storage & Cloudflare R2 Integration
 

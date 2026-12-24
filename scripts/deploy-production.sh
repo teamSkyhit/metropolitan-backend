@@ -12,6 +12,10 @@ BACKUP_KEEP="${BACKUP_KEEP:-14}"
 HEALTH_RETRIES="${HEALTH_RETRIES:-12}"
 HEALTH_DELAY_SECONDS="${HEALTH_DELAY_SECONDS:-3}"
 APP_NAME="metropolitan-backend"
+LAST_GOOD_FILE=".last-good-sha"
+PREV_SHA=""
+PM2_WAS_RUNNING=0
+LAST_BACKUP_FILE=""
 
 log() {
   printf '[deploy] %s\n' "$*"
@@ -94,7 +98,8 @@ load_node_22() {
   is_node_22 "$NODE_BIN" || fail "Refusing to deploy with $("$NODE_BIN" -v) at $NODE_BIN; Metropolitan requires Node.js >= 22.12."
 
   export NODE_BIN
-  export PATH="$(dirname "$NODE_BIN"):$PATH"
+  PATH="$(dirname "$NODE_BIN"):$PATH"
+  export PATH
   hash -r
 
   local npm_bin
@@ -117,18 +122,33 @@ read_dotenv_value() {
   ' "$key"
 }
 
-sync_code() {
+write_last_good_sha() {
+  local sha="$1"
+  printf '%s\n' "$sha" >"$DEPLOY_PATH/$LAST_GOOD_FILE"
+  log "Recorded last known-good SHA $sha in $DEPLOY_PATH/$LAST_GOOD_FILE"
+}
+
+record_previous_state() {
   [[ -d "$DEPLOY_PATH" ]] || fail "Deploy path does not exist: $DEPLOY_PATH"
   cd "$DEPLOY_PATH"
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "$DEPLOY_PATH is not a git checkout"
 
+  PREV_SHA="$(git rev-parse HEAD)"
+  if "$PM2_BIN" describe "$APP_NAME" >/dev/null 2>&1; then
+    PM2_WAS_RUNNING=1
+  fi
+  log "Previously deployed SHA: $PREV_SHA"
+  log "PM2 app $APP_NAME was running: $PM2_WAS_RUNNING"
+}
+
+sync_code() {
   log "Fetching origin/main"
   git fetch --prune origin main
   git cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null || fail "Commit $DEPLOY_SHA is not available after fetch"
   git merge-base --is-ancestor "$DEPLOY_SHA" origin/main || fail "Commit $DEPLOY_SHA is not on origin/main"
 
   # Hard reset updates tracked files only. Untracked production files (.env,
-  # uploads/) stay in place. Do not run git clean.
+  # uploads/, .last-good-sha) stay in place. Do not run git clean.
   git checkout --force -B main "$DEPLOY_SHA"
   git reset --hard "$DEPLOY_SHA"
   log "Checked out $(git rev-parse --short HEAD)"
@@ -159,6 +179,7 @@ backup_database() {
   log "Writing pre-migration backup to $dump_file"
   pg_dump --format=custom --no-owner --file="$dump_file" "$dump_url"
   chmod 600 "$dump_file"
+  LAST_BACKUP_FILE="$dump_file"
 
   # Keep a short rolling window of Metropolitan dumps only.
   mapfile -t old_dumps < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'metropolitan-backend-*.dump' -printf '%T@ %p\n' | sort -nr | awk 'NR>'"$BACKUP_KEEP"' { print $2 }')
@@ -208,10 +229,40 @@ health_check() {
 
   "$PM2_BIN" describe "$APP_NAME" || true
   "$PM2_BIN" logs "$APP_NAME" --lines 80 --nostream || true
-  fail "Service did not become healthy at $url"
+  log "Service did not become healthy at $url"
+  return 1
+}
+
+rollback_code() {
+  log "Rolling back code to previous SHA $PREV_SHA"
+  git checkout --force -B main "$PREV_SHA"
+  git reset --hard "$PREV_SHA"
+  load_node_22
+  install_and_build
+  reload_pm2
+}
+
+finish_failed_deploy() {
+  log "Pre-migration Postgres backup: ${LAST_BACKUP_FILE:-none}"
+  log "Database dumps are not restored automatically. Restore manually with pg_restore if a migration must be undone."
+
+  if [[ -z "$PREV_SHA" || "$PREV_SHA" == "$DEPLOY_SHA" || "$PM2_WAS_RUNNING" -ne 1 ]]; then
+    log "Skipping automatic code rollback (need a different previous SHA and a previously running PM2 app)."
+    fail "Deploy failed health check"
+  fi
+
+  if rollback_code && health_check; then
+    write_last_good_sha "$PREV_SHA"
+    log "Automatic code rollback to $PREV_SHA succeeded and the service is healthy."
+  else
+    log "Automatic code rollback to $PREV_SHA failed."
+  fi
+
+  fail "Deploy failed health check"
 }
 
 load_node_22
+record_previous_state
 sync_code
 # Re-load Node 22 after checkout in case PATH was altered; PM2_BIN is already set.
 load_node_22
@@ -219,5 +270,9 @@ install_and_build
 backup_database
 run_migrations
 reload_pm2
-health_check
-log "Deploy complete"
+if health_check; then
+  write_last_good_sha "$DEPLOY_SHA"
+  log "Deploy complete"
+  exit 0
+fi
+finish_failed_deploy

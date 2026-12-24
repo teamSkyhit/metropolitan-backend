@@ -156,9 +156,80 @@ On `push` to `main` or **workflow_dispatch** (from `main` only):
    or migration fails the workflow **before** PM2 reload.
 7. `pm2 startOrReload ecosystem.config.cjs` for `metropolitan-backend` only.
 8. Retry `GET /api/v1/health` on the local `PORT`. If `PROD_HEALTH_URL` is set, check that URL too.
+9. On success, write the deployed SHA to untracked `.last-good-sha`. If the health check fails after
+   PM2 reload, automatically roll the **code** back to the previous SHA (see below). The workflow
+   still fails.
 
 `ecosystem.config.cjs` sets `instances: 1` and `exec_mode: 'fork'` because rate limits are stored
 in memory. It also sets PM2 `interpreter` to Node 22 (`NODE_BIN` or the newest nvm v22 install).
+
+## Rollback
+
+Code rollback and database restore are separate. A failed health check or a manual rollback puts
+the previous application build back. It does **not** undo Prisma migrations or restore Postgres.
+
+### Automatic code rollback
+
+If `/api/v1/health` fails after `reload_pm2`, and the previous SHA differs from the deploy SHA and
+PM2 was already running `metropolitan-backend`, `scripts/deploy-production.sh`:
+
+1. Logs the pre-migration dump path under `/var/backups/pg/`.
+2. `git reset --hard` to the previous SHA, then `npm ci`, `npm run build`, and PM2 reload.
+3. Re-runs the local health check and logs whether that code rollback succeeded.
+4. Exits non-zero so GitHub Actions marks the deploy as failed.
+
+The first deploy on a fresh droplet skips automatic rollback because there is no previously running
+PM2 app.
+
+### Manual code rollback (GitHub Actions)
+
+Actions → **Rollback production** → **Run workflow**.
+
+| Input        | Meaning                                                                            |
+| ------------ | ---------------------------------------------------------------------------------- |
+| `target_ref` | Optional commit SHA or tag on `main`. If empty, the droplet uses `.last-good-sha`. |
+
+The workflow shares the `production-deploy` concurrency group, so it never overlaps a deploy. Over
+SSH it loads Node 22, checks out the target, runs `npm ci && npm run build`, reloads PM2, and
+retries `/api/v1/health` (plus `PROD_HEALTH_URL` when set). It does not run `db:deploy` or
+`db:seed`.
+
+If the bad release applied a migration the previous code cannot run against, code rollback is not
+enough. Restore the database from the pre-migration dump.
+
+### Manual database restore
+
+Use this only when a migration itself must be undone. Restoring a dump **overwrites writes that
+landed after the dump**.
+
+1. Pick the dump logged by the failed deploy, or list recent files:
+
+```bash
+ls -1t /var/backups/pg/metropolitan-backend-*.dump
+```
+
+2. Stop the API, restore, and start it again as `deploy` with Node 22 on `PATH`:
+
+```bash
+cd /var/www/prod/metropolitan-backend   # or $DO_DEPLOY_PATH
+nvm use 22
+pm2 stop metropolitan-backend
+
+# DATABASE_URL lives in .env. Strip Prisma query params before pg_restore.
+set -a
+. ./.env
+set +a
+DUMP_URL="${DATABASE_URL%%\?*}"
+pg_restore --clean --if-exists --no-owner --dbname="$DUMP_URL" \
+  /var/backups/pg/metropolitan-backend-YYYYMMDDTHHMMSSZ.dump
+
+pm2 start ecosystem.config.cjs
+pm2 save
+curl -fsS "http://127.0.0.1:${PORT:-8401}/api/v1/health"
+```
+
+3. Confirm the running code SHA matches the schema you restored (`git rev-parse HEAD`). If you
+   restored an older dump, also roll the code back to the matching release.
 
 ## Protect `main` and release
 

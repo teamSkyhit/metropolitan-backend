@@ -447,5 +447,7 @@ Do not commit seed passwords to git. Account API tokens are not needed for this 
 ## Production (DigitalOcean droplet from `main`)
 
 Merges into `main` deploy over SSH with GitHub Actions: CI gates, Node 22 (side by side with the
-droplet's system Node 20), `prisma migrate deploy`, PM2 reload, then `/api/v1/health`. See
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for secrets, one-time droplet setup, and branch protection.
+droplet's system Node 20), `prisma migrate deploy`, PM2 reload, then `/api/v1/health`. A failed
+health check rolls the code back automatically. Manual rollback is the **Rollback production**
+workflow. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for secrets, one-time droplet setup,
+rollback, database restore, and branch protection.
